@@ -120,8 +120,8 @@ function miniLogo(pair) {
 
 /* ---------------- state ---------------- */
 const DEFAULT_PAIRS = ['XAUUSD', 'EURUSD', 'GBPUSD'];
-const SETUPS = ['Liquidity sweep', 'FVG', 'Order block', 'BOS', 'CHoCH', 'Breaker', 'Killzone'];
-const MISTAKES = ['FOMO', 'Te vroeg ingestapt', 'Te laat ingestapt', 'SL verplaatst', 'Te vroeg gesloten', 'Te groot risico', 'Tegen plan in', 'Revenge trade', 'Tijdens nieuws'];
+const SETUPS = ['Liquidity sweep', 'Balance shift'];
+const MISTAKES = ['Entry zonder balance shift', 'Niet gewacht op retrace/candle close', 'SL niet op protected', 'TP niet op liquiditeit', 'SL verplaatst', 'TP niet laten lopen', 'In trade blijven kijken', 'Tijdens nieuws', 'FOMO', 'Revenge trade'];
 const EMOTIONS = ['Rustig', 'Zelfverzekerd', 'Ongeduldig', 'Twijfel', 'Angstig', 'Gefrustreerd', 'Hebzuchtig'];
 const TIMEFRAMES = ['M1', 'M5', 'M15', 'H1', 'H4'];
 const SESSIONS = ['Azië', 'Londen', 'New York', 'Buiten sessie'];
@@ -166,9 +166,10 @@ function knownPairs() {
   S.trades.forEach((t) => set.add(t.pair));
   return Array.from(set);
 }
+const RETIRED_TAGS = ['FVG', 'Order block', 'BOS', 'CHoCH', 'Breaker', 'Killzone', 'Te vroeg ingestapt', 'Te laat ingestapt', 'Te vroeg gesloten', 'Te groot risico', 'Tegen plan in'];
 function knownTags(field, base) {
   const set = new Set(base);
-  S.trades.forEach((t) => (t[field] || []).forEach((x) => set.add(x)));
+  S.trades.forEach((t) => (t[field] || []).forEach((x) => { if (RETIRED_TAGS.indexOf(x) < 0) set.add(x); }));
   return Array.from(set);
 }
 
@@ -227,6 +228,125 @@ async function compress(file) {
   } catch (e) { return file; }
 }
 
+
+/* ---------------- tradingplan ---------------- */
+const TFS = [['M', 'M'], ['W', 'W'], ['D', 'D'], ['H4', '4H'], ['H1', '1H']];
+const TF_LABEL = { M: 'Monthly', W: 'Weekly', D: 'Daily', H4: '4H', H1: '1H' };
+const COMBOS = [['M', 'W', 'D'], ['M', 'D', 'H4'], ['M', 'D', 'H1'], ['W', 'D', 'H4'], ['W', 'D', 'H1'], ['D', 'H4', 'H1']];
+const comboLabel = (c) => c.map((k) => (k === 'H4' ? '4H' : k === 'H1' ? '1H' : k)).join('+') + (c[0] === 'D' ? ' (scalp)' : '');
+const BS_TFS = ['1m', '5m', '15m', '1H'];
+const RISKS = [0.5, 1, 2];
+const planOf = (t) => (t && t.plan && typeof t.plan === 'object' ? t.plan : {});
+function tfBias(x) {
+  if (!x || !x.liq || !x.bal) return null;
+  return x.liq === x.bal && x.liq !== '50' ? x.liq : '50';
+}
+/* Uitkomst van de analyse: { state: 'aplus'|'combo'|'against'|'none'|'incomplete', label, dir } */
+function biasResult(plan, direction) {
+  const b = plan.bias || {};
+  const vals = {};
+  let filled = 0;
+  TFS.forEach(([k]) => { vals[k] = tfBias(b[k]); if (vals[k]) filled++; });
+  if (!filled) return { state: 'empty', label: 'Analyse niet ingevuld' };
+  const dir = direction === 'short' ? 'bear' : 'bull';
+  const opp = dir === 'bull' ? 'bear' : 'bull';
+  const all = (d) => TFS.every(([k]) => vals[k] === d);
+  if (all(dir)) return { state: 'aplus', label: 'A+', dir };
+  const hit = COMBOS.find((c) => c.every((k) => vals[k] === dir));
+  if (hit) return { state: 'combo', label: comboLabel(hit), dir };
+  if (all(opp) || COMBOS.some((c) => c.every((k) => vals[k] === opp))) return { state: 'against', label: 'Bias is ' + (opp === 'bull' ? 'bullish' : 'bearish') + ', trade tegen bias', dir: opp };
+  if (filled < 5) return { state: 'incomplete', label: 'Nog geen geldige combinatie', dir: null };
+  return { state: 'none', label: 'Geen geldige combinatie', dir: null };
+}
+const biasValid = (r) => r.state === 'aplus' || r.state === 'combo';
+function poiInLine(t) { const p = planOf(t); if (!p.poi_dir) return null; return p.poi_dir === (t.direction === 'short' ? 'bear' : 'bull'); }
+function poiStrong(t) { const p = planOf(t); return (p.poi_tf === 'D' || p.poi_tf === 'H4') && poiInLine(t) === true && biasValid(biasResult(p, t.direction)); }
+function plannedRR(entry, sl, tp) {
+  const e = parseNum(entry), s = parseNum(sl), t = parseNum(tp);
+  if (e == null || s == null || t == null || e === s) return null;
+  return Math.abs(t - e) / Math.abs(e - s);
+}
+function accKind(t) { const a = accById(t.account_id); return a && a.kind ? a.kind : null; }
+function sameDayTrades(t) {
+  const k = dayKey(new Date(t.opened_at));
+  return S.trades.filter((x) => x.mode === t.mode && (x.account_id || '') === (t.account_id || '') && dayKey(new Date(x.opened_at)) === k)
+    .sort((a, b) => new Date(a.opened_at) - new Date(b.opened_at) || String(a.id).localeCompare(String(b.id)));
+}
+function dayContext(t) {
+  const list = sameDayTrades(t);
+  let idx = list.findIndex((x) => x.id === t.id);
+  if (idx < 0) { idx = list.filter((x) => new Date(x.opened_at) <= new Date(t.opened_at)).length; list.splice(idx, 0, t); }
+  const before = list.slice(0, idx);
+  const prevLoss = before.some((x) => (resultOf(x) || 0) < 0);
+  return { index: idx, prevLoss };
+}
+/* Automatische plan-overtredingen (worden niet opgeslagen, altijd actueel berekend) */
+function autoViolations(t) {
+  const p = planOf(t);
+  const out = [];
+  const br = biasResult(p, t.direction);
+  if (br.state === 'none' || br.state === 'against') out.push('Geen geldige biascombinatie');
+  if (poiInLine(t) === false) out.push('POI tegen bias in');
+  const risk = p.risk_pct != null ? Number(p.risk_pct) : null;
+  const ctx = dayContext(t);
+  if (risk != null) {
+    const max = accKind(t) === 'challenge' ? 2 : 1;
+    if (risk > max) out.push('Te groot risico');
+  }
+  if (ctx.index >= 2) out.push('3e trade op een dag');
+  if (ctx.prevLoss) {
+    if (br.state !== 'aplus') out.push('Na verlies geen A+');
+    if (risk != null && risk > 0.5) out.push('Na verlies niet op 0,5% risico');
+  }
+  return out;
+}
+const allViolations = (t) => autoViolations(t).concat(t.mistakes || []);
+/* Automatische setup-tags uit de plan-check */
+function planTags(t) {
+  const p = planOf(t);
+  const out = [];
+  const br = biasResult(p, t.direction);
+  if (biasValid(br)) out.push(br.label);
+  if (p.poi_tf) out.push(TF_LABEL[p.poi_tf] + ' POI');
+  if (poiStrong(t)) out.push('Sterke POI');
+  if (p.bs_tf) out.push(p.bs_tf + ' BS');
+  if (p.entry_type === 'direct') out.push('Direct op BS');
+  if (p.entry_type === 'retrace') out.push('Retrace + candle close');
+  if (p.mgmt === 'be') out.push('BE');
+  if (p.mgmt === 'partial') out.push('Partials');
+  if (p.mgmt === 'run') out.push('Laten lopen');
+  if (Number(p.risk_pct) === 0.5) out.push('0,5% risk');
+  return out;
+}
+/* Plan-score: alleen regels die je hebt ingevuld tellen mee */
+function planChecks(t) {
+  const p = planOf(t);
+  const checks = [];
+  const br = biasResult(p, t.direction);
+  const v = autoViolations(t);
+  const m = t.mistakes || [];
+  if (br.state !== 'empty' && br.state !== 'incomplete') checks.push(['Geldige bias (A+ of combinatie)', biasValid(br)]);
+  if (p.poi_dir) checks.push(['POI in lijn met bias', poiInLine(t) === true]);
+  if (p.bs_tf || m.indexOf('Entry zonder balance shift') >= 0) checks.push(['Entry op balance shift', !!p.bs_tf && m.indexOf('Entry zonder balance shift') < 0]);
+  if (p.sl_protected != null) checks.push(['SL op protected', p.sl_protected === true]);
+  if (p.tp_liquidity != null) checks.push(['TP op liquiditeit', p.tp_liquidity === true]);
+  if (p.risk_pct != null) checks.push(['Risico binnen regel', v.indexOf('Te groot risico') < 0]);
+  checks.push(['Max 2 trades per dag', v.indexOf('3e trade op een dag') < 0]);
+  if (dayContext(t).prevLoss) checks.push(['Na verlies: A+ op 0,5%', v.indexOf('Na verlies geen A+') < 0 && v.indexOf('Na verlies niet op 0,5% risico') < 0]);
+  if (p.sl_moved != null) checks.push(['SL niet verplaatst', p.sl_moved === false && m.indexOf('SL verplaatst') < 0]);
+  if (t.mode === 'live' && p.phone_closed != null) checks.push(['Telefoon dicht tijdens trade', p.phone_closed === true]);
+  const passed = checks.filter((c) => c[1]).length;
+  return { checks, passed, total: checks.length, clean: allViolations(t).length === 0 };
+}
+/* Vorige analyse van hetzelfde pair overnemen (live: zelfde dag; backtest: laatste) */
+function previousAnalysis(mode, pair, when) {
+  const k = dayKey(when);
+  const cand = S.trades.filter((x) => x.mode === mode && x.pair === pair && planOf(x).bias && Object.keys(planOf(x).bias).length)
+    .filter((x) => mode === 'backtest' || dayKey(new Date(x.opened_at)) === k)
+    .sort((a, b) => new Date(b.opened_at) - new Date(a.opened_at));
+  return cand[0] || null;
+}
+
 /* ---------------- trade form ---------------- */
 function lastTrade() { return S.trades.find((t) => t.mode === S.mode) || S.trades[0]; }
 function openNew() {
@@ -239,14 +359,26 @@ function openNew() {
     account_id: accId !== 'all' ? accId : (accs[0] ? accs[0].id : ''),
     pair: lt ? lt.pair : 'XAUUSD', direction: 'long',
     opened_at: toLocalInput(now), session: sessionFor(now), sessionManual: false,
-    timeframe: lt && lt.timeframe ? lt.timeframe : 'M15',
+    timeframe: '',
     outcome: null, r: '', money: '',
     entry: '', sl: '', tp: '', exit: '',
     setups: [], emotion: '', mistakes: [], notes: '',
-    shots: [], newFiles: [], removed: [], more: false
+    shots: [], newFiles: [], removed: [], more: false,
+    plan: { bias: {}, risk_pct: lastRisk() }, biasFrom: null
   };
+  applyPrevAnalysis();
   S.detail = null;
   render();
+}
+function lastRisk() { const lt = S.trades.find((t) => t.mode === S.mode && planOf(t).risk_pct != null); return lt ? Number(planOf(lt).risk_pct) : 1; }
+function applyPrevAnalysis() {
+  const f = S.form;
+  if (!f || f.id) return;
+  const prev = previousAnalysis(f.mode, f.pair, new Date(f.opened_at));
+  if (prev) {
+    f.plan.bias = JSON.parse(JSON.stringify(planOf(prev).bias));
+    f.biasFrom = prev.pair + ' · ' + clean(dfDay.format(new Date(prev.opened_at))) + ' ' + clean(dfTime.format(new Date(prev.opened_at)));
+  } else if (f.biasFrom) { f.plan.bias = {}; f.biasFrom = null; }
 }
 function openEdit(t) {
   const r = t.result_r != null ? Number(t.result_r) : null;
@@ -263,7 +395,8 @@ function openEdit(t) {
     tp: t.take_profit == null ? '' : String(t.take_profit), exit: t.exit_price == null ? '' : String(t.exit_price),
     setups: (t.setups || []).slice(), emotion: t.emotion || '', mistakes: (t.mistakes || []).slice(), notes: t.notes || '',
     shots: (t.screenshots || []).slice(), newFiles: [], removed: [],
-    more: !!(t.entry_price || t.stop_loss || t.take_profit || t.exit_price || (t.setups || []).length || t.emotion || (t.mistakes || []).length)
+    more: false,
+    plan: JSON.parse(JSON.stringify(Object.assign({ bias: {} }, planOf(t)))), biasFrom: null
   };
   S.detail = null;
   ensureUrls(S.form.shots);
@@ -300,8 +433,10 @@ async function saveForm() {
     result_money: f.outcome ? (f.outcome === 'be' && parseNum(f.money) == null ? 0 : signed(f.money, f.outcome)) : null,
     entry_price: parseNum(f.entry), stop_loss: parseNum(f.sl), take_profit: parseNum(f.tp), exit_price: parseNum(f.exit),
     setups: f.setups, emotion: f.emotion || null, mistakes: f.mistakes, notes: f.notes.trim() || null,
+    plan: cleanPlan(f.plan),
     updated_at: new Date().toISOString()
   };
+  if (row.plan.bs_tf) row.timeframe = row.plan.bs_tf;
   try {
     let saved;
     if (f.id) {
@@ -335,8 +470,20 @@ async function saveForm() {
   } catch (e) {
     console.error(e);
     S.busy = false;
-    toast('Opslaan mislukt: ' + (e.message || e));
+    toast(/plan|kind|column/i.test(e.message || '') ? 'Database nog bijwerken: draai supabase-tradingplan.sql in Supabase.' : 'Opslaan mislukt: ' + (e.message || e));
   }
+}
+function cleanPlan(p) {
+  const out = {};
+  Object.keys(p || {}).forEach((k) => {
+    const v = p[k];
+    if (v === '' || v == null) return;
+    if (k === 'poi_x' || k === 'poi_p' || k === 'partial_rr') { const n = parseNum(v); if (n != null) out[k] = n; return; }
+    if (k === 'observation') { if (String(v).trim()) out[k] = String(v).trim(); return; }
+    out[k] = v;
+  });
+  if (out.bias) { const b = {}; Object.keys(out.bias).forEach((tf) => { const x = out.bias[tf] || {}; if (x.liq || x.bal) b[tf] = { liq: x.liq || null, bal: x.bal || null }; }); out.bias = b; }
+  return out;
 }
 async function deleteTrade(id) {
   const t = S.trades.find((x) => x.id === id);
@@ -352,14 +499,14 @@ async function deleteTrade(id) {
 /* ---------------- accounts ---------------- */
 function openAccForm(a) {
   S.accForm = a ? {
-    id: a.id, mode: a.mode, name: a.name, firm: a.firm || '',
+    id: a.id, mode: a.mode, name: a.name, firm: a.firm || '', kind: a.kind || '',
     starting_balance: a.starting_balance == null ? '' : String(a.starting_balance),
     profit_target_pct: a.profit_target_pct == null ? '' : String(a.profit_target_pct),
     daily_loss_pct: a.daily_loss_pct == null ? '' : String(a.daily_loss_pct),
     max_drawdown_pct: a.max_drawdown_pct == null ? '' : String(a.max_drawdown_pct),
     own_daily_stop_losses: a.own_daily_stop_losses == null ? '' : String(a.own_daily_stop_losses),
     own_daily_stop_pct: a.own_daily_stop_pct == null ? '' : String(a.own_daily_stop_pct)
-  } : { id: null, mode: S.mode, name: '', firm: '', starting_balance: '', profit_target_pct: '', daily_loss_pct: '', max_drawdown_pct: '', own_daily_stop_losses: '', own_daily_stop_pct: '' };
+  } : { id: null, mode: S.mode, name: '', firm: '', kind: '', starting_balance: '', profit_target_pct: '', daily_loss_pct: '', max_drawdown_pct: '', own_daily_stop_losses: '', own_daily_stop_pct: '' };
   render();
 }
 async function saveAcc() {
@@ -368,7 +515,7 @@ async function saveAcc() {
   if (!f.name.trim()) { toast('Geef het account een naam.'); return; }
   S.busy = true; render();
   const row = {
-    mode: f.mode, name: f.name.trim(), firm: f.firm.trim() || null,
+    mode: f.mode, name: f.name.trim(), firm: f.firm.trim() || null, kind: f.mode === 'live' ? (f.kind || null) : null,
     starting_balance: parseNum(f.starting_balance), profit_target_pct: parseNum(f.profit_target_pct),
     daily_loss_pct: parseNum(f.daily_loss_pct), max_drawdown_pct: parseNum(f.max_drawdown_pct),
     own_daily_stop_losses: parseNum(f.own_daily_stop_losses) == null ? null : Math.round(parseNum(f.own_daily_stop_losses)),
@@ -377,7 +524,7 @@ async function saveAcc() {
   const q = f.id ? sb.from('accounts').update(row).eq('id', f.id).select().single() : sb.from('accounts').insert(row).select().single();
   const { data, error } = await q;
   S.busy = false;
-  if (error) { toast('Opslaan mislukt: ' + error.message); return; }
+  if (error) { toast(/kind|column/i.test(error.message) ? 'Database nog bijwerken: draai supabase-tradingplan.sql in Supabase.' : 'Opslaan mislukt: ' + error.message); return; }
   S.accounts = S.accounts.filter((a) => a.id !== data.id).concat([data]);
   if (!f.id) { S.acc[data.mode] = data.id; savePrefs(); }
   S.accForm = null;
@@ -451,7 +598,15 @@ function computeStats(list) {
     avgWin: wins.length ? gw / wins.length : null, avgLoss: losses.length ? -gl / losses.length : null,
     pf: gl ? gw / gl : (gw ? Infinity : null), maxDD, bw, bl, curve, money,
     bySession: groupBy((t) => t.session), byPair: groupBy((t) => t.pair), bySetup: groupBy((t) => t.setups),
-    byMistake: groupBy((t) => t.mistakes).sort((a, b) => a.r - b.r),
+    byMistake: groupBy((t) => allViolations(t)).sort((a, b) => a.r - b.r),
+    byBias: groupBy((t) => { const r = biasResult(planOf(t), t.direction); return r.state === 'aplus' ? 'A+' : r.state === 'combo' ? r.label : r.state === 'empty' ? null : 'Geen geldige bias'; }),
+    byPoi: groupBy((t) => (planOf(t).poi_tf ? TF_LABEL[planOf(t).poi_tf] + ' POI' : null)),
+    byBs: groupBy((t) => (planOf(t).bs_tf ? planOf(t).bs_tf + ' BS' : null)),
+    byEntry: groupBy((t) => (planOf(t).entry_type === 'direct' ? 'Direct op BS' : planOf(t).entry_type === 'retrace' ? 'Retrace + candle close' : null)),
+    byMgmt: groupBy((t) => ({ be: 'BE', partial: 'Partials', run: 'Laten lopen' })[planOf(t).mgmt] || null),
+    byPlan: groupBy((t) => (planChecks(t).total ? (allViolations(t).length ? 'Met fouten' : 'Volgens plan') : null)),
+    byStrong: groupBy((t) => (planOf(t).poi_tf ? (poiStrong(t) ? 'Sterke POI' : 'Overige POI') : null)),
+    closedList: closed,
     byWeekday: groupBy((t) => ['Zo', 'Ma', 'Di', 'Wo', 'Do', 'Vr', 'Za'][new Date(t.opened_at).getDay()]).sort((a, b) => ['Ma', 'Di', 'Wo', 'Do', 'Vr', 'Za', 'Zo'].indexOf(a.k) - ['Ma', 'Di', 'Wo', 'Do', 'Vr', 'Za', 'Zo'].indexOf(b.k))
   };
 }
@@ -524,7 +679,9 @@ function tradeCard(t) {
   const d = new Date(t.opened_at);
   const acc = accById(t.account_id);
   const meta = [clean(dfTime.format(d)), t.session, t.timeframe].filter(Boolean).join(' · ');
-  const tags = (t.setups || []).slice(0, 3).map((s) => '<span class="tag">' + esc(s) + '</span>').join('');
+  const pc = planChecks(t);
+  const tags = planTags(t).concat(t.setups || []).slice(0, 3).map((s) => '<span class="tag">' + esc(s) + '</span>').join('') +
+    (pc.total ? '<span class="tag ' + (pc.passed === pc.total ? 'tag-ok' : 'tag-bad') + '">plan ' + pc.passed + '/' + pc.total + '</span>' : '');
   const shots = (t.screenshots || []).length ? '<span class="cam">' + I.cam + (t.screenshots || []).length + '</span>' : '';
   return '<button type="button" class="trade" data-a="open" data-v="' + t.id + '">' + assetLogo(t.pair) +
     '<div class="mid"><div class="row"><span class="pair">' + esc(t.pair) + '</span><span class="dir ' + t.direction + '">' + t.direction.toUpperCase() + '</span>' + shots + '</div>' +
@@ -564,13 +721,25 @@ function tradesView() {
 }
 function barsHtml(rows, opts) {
   const o = opts || {};
-  if (!rows.length) return '<span class="hint">' + (o.empty || 'Nog geen gegevens.') + '</span>';
+  if (!rows.length) return o.empty === '' ? '' : '<span class="hint">' + (o.empty || 'Nog geen gegevens.') + '</span>';
   const max = Math.max.apply(null, rows.map((x) => Math.abs(x.r))) || 1;
   return '<div class="bars">' + rows.map((x) => {
     const w = Math.max(2, Math.round((Math.abs(x.r) / max) * 100));
     const col = x.r > 0 ? 'var(--win)' : x.r < 0 ? 'var(--loss)' : 'var(--muted)';
-    return '<span class="n">' + (o.logo ? miniLogo(x.k) + ' ' : '') + esc(x.k) + ' <span class="muted">· ' + x.n + '</span></span><div class="track"><div class="fill" style="width:' + w + '%;background:' + col + '"></div></div><span class="val ' + cls(x.r) + '">' + fmtR(x.r) + '</span>';
+    return '<span class="n">' + (o.logo ? miniLogo(x.k) + ' ' : '') + esc(x.k) + ' <span class="muted">· ' + x.n + (o.wr ? ' · ' + Math.round((x.w / x.n) * 100) + '%' : '') + '</span></span><div class="track"><div class="fill" style="width:' + w + '%;background:' + col + '"></div></div><span class="val ' + cls(x.r) + '">' + fmtR(x.r) + '</span>';
   }).join('') + '</div>';
+}
+function matrixHtml(closed) {
+  const rows = TFS.map(([k]) => k), cols = BS_TFS;
+  const cell = {};
+  let any = false;
+  closed.forEach((t) => { const p = planOf(t); if (!p.poi_tf || !p.bs_tf) return; any = true; const key = p.poi_tf + '|' + p.bs_tf; cell[key] = cell[key] || { n: 0, r: 0, w: 0 }; cell[key].n++; cell[key].r += Number(t.result_r); if (Number(t.result_r) > 0) cell[key].w++; });
+  if (!any) return '';
+  const usedRows = rows.filter((r) => cols.some((c) => cell[r + '|' + c]));
+  return '<div class="card"><h3>POI × balance shift</h3><span class="hint">Totaal R · winrate · aantal trades</span><div class="matrix" style="grid-template-columns:64px repeat(' + cols.length + ',minmax(0,1fr))"><span></span>' +
+    cols.map((c) => '<span class="mh">' + c + '</span>').join('') +
+    usedRows.map((r) => '<span class="mh" style="text-align:left">' + TF_LABEL[r] + '</span>' + cols.map((c) => { const x = cell[r + '|' + c]; return x ? '<span class="mc ' + cls(x.r) + '"><b>' + fmtR(x.r) + '</b><small>' + Math.round((x.w / x.n) * 100) + '% · ' + x.n + '</small></span>' : '<span class="mc empty">–</span>'; }).join('')).join('') +
+  '</div></div>';
 }
 function curveSvg(curve) {
   if (curve.length < 2) return '<span class="hint">De equity curve verschijnt zodra je trades met een R-resultaat hebt.</span>';
@@ -605,6 +774,16 @@ function statsView() {
     kpiHtml('Max drawdown', s.maxDD ? fmtR(-s.maxDD) : '0R', s.maxDD ? 'loss' : '', 'piek tot dal') +
     kpiHtml('Reeksen', s.bw + ' / ' + s.bl, '', 'winst / verlies') + '</div>';
   html += '<div class="card"><div class="row between"><h3>Equity curve</h3><span class="hint">in R</span></div>' + curveSvg(s.curve) + '</div>';
+  const planEmpty = 'Vul de plan-check in bij je trades om dit te zien.';
+  html += '<div class="sec-head" style="margin-top:4px"><span>Tradingplan</span><small>Wat werkt in jouw plan</small></div>';
+  html += '<div class="card"><h3>Volgens plan vs met fouten</h3>' + barsHtml(s.byPlan, { empty: planEmpty, wr: true }) + '</div>';
+  html += '<div class="card"><h3>Per biascombinatie</h3>' + barsHtml(s.byBias, { empty: planEmpty, wr: true }) + '</div>';
+  html += '<div class="card"><h3>Per POI-timeframe</h3>' + barsHtml(s.byPoi, { empty: planEmpty, wr: true }) + barsHtml(s.byStrong, { empty: '', wr: true }) + '</div>';
+  html += '<div class="card"><h3>Per balance shift</h3>' + barsHtml(s.byBs, { empty: planEmpty, wr: true }) + '</div>';
+  html += matrixHtml(s.closedList);
+  html += '<div class="card"><h3>Per entry-type</h3>' + barsHtml(s.byEntry, { empty: planEmpty, wr: true }) + '</div>';
+  html += '<div class="card"><h3>Per management</h3>' + barsHtml(s.byMgmt, { empty: planEmpty, wr: true }) + '</div>';
+  html += '<div class="sec-head" style="margin-top:4px"><span>Overig</span></div>';
   html += '<div class="card"><h3>Per sessie</h3>' + barsHtml(s.bySession) + '</div>';
   html += '<div class="card"><h3>Per pair</h3>' + barsHtml(s.byPair, { logo: true }) + '</div>';
   html += '<div class="card"><h3>Per setup</h3>' + barsHtml(s.bySetup, { empty: 'Voeg setups toe bij "Meer details" om te zien welke het best werken.' }) + '</div>';
@@ -680,7 +859,7 @@ function weekView() {
   if (!list.length) {
     html += '<div class="card"><span class="hint">' + (off === 0 ? 'Nog geen trades deze week. Je kunt je review alvast beginnen.' : 'Geen trades in deze week.') + '</span></div>';
   } else {
-    const clean0 = list.filter((t) => !(t.mistakes || []).length).length;
+    const clean0 = list.filter((t) => !allViolations(t).length).length;
     const planPct = Math.round((clean0 / list.length) * 100);
     const days = {};
     list.forEach((t) => { if (t.result_r == null) return; const k = dayKey(new Date(t.opened_at)); days[k] = (days[k] || 0) + Number(t.result_r); });
@@ -785,8 +964,32 @@ function moreView() {
 function optBtn(action, value, label, on, extra) {
   return '<button type="button" class="opt' + (on ? ' on' : '') + (extra ? ' ' + extra : '') + '" data-a="' + action + '" data-v="' + esc(value) + '" aria-pressed="' + !!on + '">' + label + '</button>';
 }
+function segMini(action, tf, field, cur) {
+  const opts = [['bull', '▲', 'Bullish'], ['bear', '▼', 'Bearish'], ['50', '=', '50/50']];
+  return '<div class="mini-seg">' + opts.map((o) => '<button type="button" class="ms ' + (o[0] === '50' ? 'fifty' : o[0]) + (cur === o[0] ? ' on' : '') + '" data-a="' + action + '" data-v="' + tf + '|' + field + '|' + o[0] + '" aria-label="' + TF_LABEL[tf] + ' ' + (field === 'liq' ? 'liquiditeit' : 'balans') + ' ' + o[2] + '" aria-pressed="' + (cur === o[0]) + '">' + o[1] + '</button>').join('') + '</div>';
+}
+function biasPill(v) {
+  if (!v) return '<span class="bpill">–</span>';
+  return '<span class="bpill ' + (v === '50' ? 'fifty' : v) + '">' + (v === 'bull' ? 'Bull' : v === 'bear' ? 'Bear' : '50/50') + '</span>';
+}
+function biasBanner(r) {
+  const cls2 = r.state === 'aplus' ? 'good strong' : r.state === 'combo' ? 'good' : r.state === 'against' || r.state === 'none' ? 'bad' : 'neutral';
+  const txt = r.state === 'aplus' ? 'A+ setup · alle timeframes ' + (r.dir === 'bull' ? 'bullish' : 'bearish')
+    : r.state === 'combo' ? 'Geldige combinatie: ' + r.label
+    : r.label;
+  return '<div class="banner ' + cls2 + '">' + esc(txt) + '</div>';
+}
+function yesNo(action, cur, yesLabel, noLabel) {
+  return '<div class="grid2">' + optBtn(action, 'yes', yesLabel || 'Ja', cur === true, cur === true ? 'win-on' : '') + optBtn(action, 'no', noLabel || 'Nee', cur === false, cur === false ? 'loss-on' : '') + '</div>';
+}
+function rrHintHtml() {
+  const f = S.form; const rr = f ? plannedRR(f.entry, f.sl, f.tp) : null;
+  return rr != null ? 'Geplande RR: <b style="color:var(--text)">' + rr.toFixed(2).replace('.', ',') + '</b>' : 'Vul entry, SL en TP in voor je RR.';
+}
+function section(title, sub) { return '<div class="sec-head"><span>' + title + '</span>' + (sub ? '<small>' + sub + '</small>' : '') + '</div>'; }
 function formSheet() {
   const f = S.form;
+  const p = f.plan;
   const accs = accountsOf(f.mode);
   const pairs = knownPairs();
   if (pairs.indexOf(f.pair) < 0) pairs.push(f.pair);
@@ -794,19 +997,22 @@ function formSheet() {
   const outs = [['win', 'Winst', 'win-on'], ['loss', 'Verlies', 'loss-on'], ['be', 'Break-even', 'be-on']];
   const outCls = f.outcome === 'loss' ? 'loss' : f.outcome === 'win' ? 'win' : '';
   const sg = f.outcome === 'loss' ? '−' : f.outcome === 'win' ? '+' : '';
-  const shots = f.shots.map((p) => '<div class="shot">' + (urlOf(p) ? '<img src="' + esc(urlOf(p)) + '" alt="Screenshot">' : '') + '<button type="button" class="x" data-a="f-rmshot" data-v="' + esc(p) + '" aria-label="Screenshot verwijderen">×</button></div>').join('') +
+  const shots = f.shots.map((x) => '<div class="shot">' + (urlOf(x) ? '<img src="' + esc(urlOf(x)) + '" alt="Screenshot">' : '') + '<button type="button" class="x" data-a="f-rmshot" data-v="' + esc(x) + '" aria-label="Screenshot verwijderen">×</button></div>').join('') +
     f.newFiles.map((x, i) => '<div class="shot"><img src="' + x.url + '" alt="Nieuwe screenshot"><button type="button" class="x" data-a="f-rmnew" data-v="' + i + '" aria-label="Screenshot verwijderen">×</button></div>').join('');
-  const chipList = (field, base, action) => { const all = knownTags(field, base); f[field].forEach((x) => { if (all.indexOf(x) < 0) all.push(x); }); return all; };
-  const chipHtml = (field, base, action) => chipList(field, base, action)
-    .map((s) => '<button type="button" class="chip' + (f[field].indexOf(s) >= 0 ? ' on' : '') + '" data-a="' + action + '" data-v="' + esc(s) + '">' + esc(s) + '</button>').join('');
-  const more = f.more ? (
-    '<div class="field"><span class="lab">Prijzen</span><div class="grid2">' +
-      ['entry:Entry', 'sl:Stop loss', 'tp:Take profit', 'exit:Exit'].map((x) => { const [k, l] = x.split(':'); return '<label class="affix"><span>' + l + '</span><input inputmode="decimal" data-f="' + k + '" value="' + esc(f[k]) + '" aria-label="' + l + '" style="font-size:16px;font-weight:600"></label>'; }).join('') +
-    '</div></div>' +
-    '<div class="field"><span class="lab">Setups</span><div class="chips">' + chipHtml('setups', SETUPS, 'f-setup') + '<button type="button" class="chip add" data-a="f-addsetup">+ Eigen</button></div></div>' +
-    '<div class="field"><span class="lab">Emotie</span><div class="chips">' + EMOTIONS.map((e) => '<button type="button" class="chip' + (f.emotion === e ? ' on' : '') + '" data-a="f-emo" data-v="' + e + '">' + e + '</button>').join('') + '</div></div>' +
-    '<div class="field"><span class="lab">Fouten</span><div class="chips">' + chipHtml('mistakes', MISTAKES, 'f-mistake') + '<button type="button" class="chip add" data-a="f-addmistake">+ Eigen</button></div></div>'
-  ) : '';
+  const chipList = (field, base) => { const all = knownTags(field, base); f[field].forEach((x) => { if (all.indexOf(x) < 0) all.push(x); }); return all; };
+  const chipHtml = (field, base, action) => chipList(field, base).map((x) => '<button type="button" class="chip' + (f[field].indexOf(x) >= 0 ? ' on' : '') + '" data-a="' + action + '" data-v="' + esc(x) + '">' + esc(x) + '</button>').join('');
+  // live preview-object voor automatische checks
+  const pseudo = { id: f.id || '__new', mode: f.mode, account_id: f.account_id || null, pair: f.pair, direction: f.direction, opened_at: new Date(f.opened_at || Date.now()).toISOString(), plan: cleanPlan(p), mistakes: f.mistakes, result_r: null, result_money: null };
+  const br = biasResult(pseudo.plan, f.direction);
+  const autoTags = planTags(pseudo);
+  const autoV = autoViolations(pseudo);
+  const inLine = poiInLine(pseudo);
+
+  const biasRows = TFS.map(([k, lab]) => {
+    const x = (p.bias || {})[k] || {};
+    return '<span class="tf">' + lab + '</span>' + segMini('f-bias', k, 'liq', x.liq) + segMini('f-bias', k, 'bal', x.bal) + biasPill(tfBias(x));
+  }).join('');
+
   return '<div class="overlay" role="dialog" aria-modal="true" aria-label="' + (f.id ? 'Trade bewerken' : 'Nieuwe trade') + '"><div class="sheet">' +
     '<div class="sheet-head"><button type="button" class="iconbtn" data-a="close" aria-label="Sluiten">' + I.close + '</button>' +
       '<div class="sheet-title"><b>' + (f.id ? 'Trade bewerken' : 'Nieuwe trade') + '</b><span>' + (f.mode === 'live' ? 'Live trade' : 'Backtest') + '</span></div>' +
@@ -814,28 +1020,85 @@ function formSheet() {
     '<div class="sheet-body" data-keep="form">' +
       '<div class="field"><span class="lab">' + (f.mode === 'live' ? 'Account' : 'Backtest-set') + '</span><div class="select-wrap"><select class="select" data-f="account_id" style="min-height:48px;font-size:15px">' + accOpts + '</select></div></div>' +
       '<div class="field"><span class="lab">Pair</span><div class="grid4">' +
-        pairs.map((p) => optBtn('f-pair', p, miniLogo(p) + esc(p), f.pair === p, 'tall')).join('') +
+        pairs.map((x) => optBtn('f-pair', x, miniLogo(x) + esc(x), f.pair === x, 'tall')).join('') +
         '<button type="button" class="opt tall dashed" data-a="f-addpair" aria-label="Pair toevoegen" style="font-size:20px">+</button></div></div>' +
       '<div class="field"><span class="lab">Richting</span><div class="grid2">' +
         optBtn('f-dir', 'long', I.up + 'Long', f.direction === 'long', f.direction === 'long' ? 'win-on' : '') +
         optBtn('f-dir', 'short', I.down + 'Short', f.direction === 'short', f.direction === 'short' ? 'loss-on' : '') + '</div></div>' +
       '<div class="field"><span class="lab">Datum en tijd</span><div class="grid2">' +
         '<input class="input" type="datetime-local" data-f="opened_at" value="' + esc(f.opened_at) + '" aria-label="Datum en tijd" style="font-size:15px">' +
-        '<div class="select-wrap"><select class="select" data-f="session" aria-label="Sessie" style="min-height:48px;font-size:15px">' + SESSIONS.map((s) => '<option' + (f.session === s ? ' selected' : '') + '>' + s + '</option>').join('') + '</select></div></div>' +
-        '<div class="chips">' + TIMEFRAMES.map((tf) => '<button type="button" class="chip' + (f.timeframe === tf ? ' on' : '') + '" data-a="f-tf" data-v="' + tf + '">' + tf + '</button>').join('') + '</div></div>' +
-      '<div class="field"><span class="lab">Resultaat</span><div class="grid3">' + outs.map((o) => optBtn('f-out', o[0], o[1], f.outcome === o[0], f.outcome === o[0] ? o[2] : '')).join('') + '</div>' +
+        '<div class="select-wrap"><select class="select" data-f="session" aria-label="Sessie" style="min-height:48px;font-size:15px">' + SESSIONS.map((x) => '<option' + (f.session === x ? ' selected' : '') + '>' + x + '</option>').join('') + '</select></div></div></div>' +
+
+      section('1 · Analyse', 'Liquiditeit en balans per timeframe') +
+      (f.biasFrom ? '<div class="row between hint"><span>Overgenomen van ' + esc(f.biasFrom) + '</span><button type="button" class="linkbtn" data-a="f-biasclear">Leegmaken</button></div>' : '') +
+      '<div class="bias-grid"><span></span><span class="colh">Liquiditeit</span><span class="colh">Balans</span><span class="colh">Bias</span>' + biasRows + '</div>' +
+      biasBanner(br) +
+
+      section('2 · POI', 'Gebied tussen liquiditeit (X) en protected (P)') +
+      '<div class="chips">' + TFS.map(([k]) => '<button type="button" class="chip' + (p.poi_tf === k ? ' on' : '') + '" data-a="f-plan" data-v="poi_tf|' + k + '">' + TF_LABEL[k] + '</button>').join('') + '</div>' +
+      '<div class="grid2">' + optBtn('f-plan', 'poi_dir|bull', 'Bullish POI', p.poi_dir === 'bull', p.poi_dir === 'bull' ? 'win-on' : '') + optBtn('f-plan', 'poi_dir|bear', 'Bearish POI', p.poi_dir === 'bear', p.poi_dir === 'bear' ? 'loss-on' : '') + '</div>' +
+      (inLine === false ? '<div class="banner bad">POI ligt tegen je trade-richting in</div>' : poiStrong(pseudo) ? '<div class="banner good">Sterke POI: Daily/4H in lijn met je bias</div>' : '') +
+      '<div class="grid2"><label class="affix"><span>X liq.</span><input inputmode="decimal" data-pf="poi_x" value="' + esc(p.poi_x == null ? '' : p.poi_x) + '" aria-label="Prijs liquiditeit X" style="font-size:16px;font-weight:600"></label>' +
+        '<label class="affix"><span>P prot.</span><input inputmode="decimal" data-pf="poi_p" value="' + esc(p.poi_p == null ? '' : p.poi_p) + '" aria-label="Prijs protected P" style="font-size:16px;font-weight:600"></label></div>' +
+
+      section('3 · Entry', 'Balance shift in de POI') +
+      '<div class="chips">' + BS_TFS.map((k) => '<button type="button" class="chip' + (p.bs_tf === k ? ' on' : '') + '" data-a="f-plan" data-v="bs_tf|' + k + '">' + k + ' BS</button>').join('') + '</div>' +
+      '<div class="grid2">' + optBtn('f-plan', 'entry_type|direct', 'Direct op BS', p.entry_type === 'direct') + optBtn('f-plan', 'entry_type|retrace', 'Retrace + candle close', p.entry_type === 'retrace') + '</div>' +
+      '<div class="grid3 price3">' +
+        ['entry:Entry', 'sl:SL', 'tp:TP'].map((x) => { const [k, l] = x.split(':'); return '<label class="affix"><span>' + l + '</span><input inputmode="decimal" data-f="' + k + '" value="' + esc(f[k]) + '" aria-label="' + l + '" style="font-size:15px;font-weight:600"></label>'; }).join('') + '</div>' +
+      '<span class="hint" id="rr-hint">' + rrHintHtml() + '</span>' +
+      '<div class="field"><span class="lab">SL op protected?</span>' + yesNo('f-yn-sl_protected', p.sl_protected) + '</div>' +
+      '<div class="field"><span class="lab">TP op liquiditeit?</span>' + yesNo('f-yn-tp_liquidity', p.tp_liquidity) + '</div>' +
+      '<div class="field"><span class="lab">Risico</span><div class="grid3">' + RISKS.map((r) => optBtn('f-risk', String(r), String(r).replace('.', ',') + '%', Number(p.risk_pct) === r)).join('') + '</div></div>' +
+
+      section('4 · Resultaat', '') +
+      '<div class="grid3">' + outs.map((o) => optBtn('f-out', o[0], o[1], f.outcome === o[0], f.outcome === o[0] ? o[2] : '')).join('') + '</div>' +
         (f.outcome && f.outcome !== 'be' ? '<div class="grid2">' +
-          '<label class="affix"><span>' + sg + 'R</span><input inputmode="decimal" data-f="r" value="' + esc(f.r) + '" placeholder="2,1" aria-label="Resultaat in R" class="' + outCls + '" style="color:var(--' + outCls + ')"></label>' +
+          '<label class="affix"><span>' + sg + 'R</span><input inputmode="decimal" data-f="r" value="' + esc(f.r) + '" placeholder="2,1" aria-label="Resultaat in R" style="color:var(--' + outCls + ')"></label>' +
           '<label class="affix"><span>' + sg + '$</span><input inputmode="decimal" data-f="money" value="' + esc(f.money) + '" placeholder="208" aria-label="Resultaat in dollar" style="color:var(--' + outCls + ')"></label></div>' : '') +
-        (!f.outcome ? '<span class="hint">Nog open? Laat leeg en vul het resultaat later in.</span>' : '') + '</div>' +
+        (!f.outcome ? '<span class="hint">Nog open? Laat leeg en vul het later in.</span>' : '') +
+      '<div class="field"><span class="lab">Management</span><div class="grid3">' +
+        optBtn('f-plan', 'mgmt|be', 'BE', p.mgmt === 'be') + optBtn('f-plan', 'mgmt|partial', 'Partials', p.mgmt === 'partial') + optBtn('f-plan', 'mgmt|run', 'Laten lopen', p.mgmt === 'run') + '</div>' +
+        (p.mgmt === 'partial' || p.mgmt === 'be' ? '<label class="affix"><span>' + (p.mgmt === 'be' ? 'BE bij RR' : 'Partial bij RR') + '</span><input inputmode="decimal" data-pf="partial_rr" value="' + esc(p.partial_rr == null ? '' : p.partial_rr) + '" placeholder="0,75" style="font-size:16px;font-weight:600"></label>' : '') + '</div>' +
+      '<div class="field"><span class="lab">SL verplaatst?</span>' + yesNo('f-yn-sl_moved', p.sl_moved) + '</div>' +
+      (f.mode === 'live' ? '<div class="field"><span class="lab">Telefoon/laptop dicht tijdens de trade?</span>' + yesNo('f-yn-phone_closed', p.phone_closed) + '</div>' : '') +
+
+      section('5 · Journal', '') +
       '<div class="field"><span class="lab">Screenshots</span><div class="shots">' + shots +
         '<label class="shot-add">' + I.camera + 'Foto, camera of bestand<input type="file" accept="image/*" multiple data-file="1" aria-label="Screenshots toevoegen"></label></div></div>' +
-      '<div class="field"><span class="lab">Notitie</span><textarea class="textarea" data-f="notes" rows="4" placeholder="Waarom ingestapt, hoe voelde het, wat leer je ervan? Tik op de microfoon van je toetsenbord om in te spreken.">' + esc(f.notes) + '</textarea></div>' +
-      '<button type="button" class="details-toggle" data-a="f-more" aria-expanded="' + f.more + '"><span><b>Meer details</b><small>Prijzen, setups, emotie, fouten</small></span>' + (f.more ? I.chevUp : I.chev) + '</button>' +
-      more +
+      '<div class="field"><span class="lab">Notitie</span><textarea class="textarea" data-f="notes" rows="4" placeholder="Je verhaal: wat zag je, waarom deze trade? Tik op de microfoon van je toetsenbord om in te spreken.">' + esc(f.notes) + '</textarea></div>' +
+      '<div class="field"><span class="lab">Eigen observatie</span><textarea class="textarea" data-pf="observation" rows="2" placeholder="Iets wat buiten je plan valt en je wilt onthouden of testen" style="min-height:80px">' + esc(p.observation || '') + '</textarea></div>' +
+      '<div class="field"><span class="lab">Setups</span>' +
+        (autoTags.length ? '<div class="chips">' + autoTags.map((x) => '<span class="chip auto">' + esc(x) + '</span>').join('') + '</div><span class="hint">Automatisch uit je plan-check</span>' : '') +
+        '<div class="chips">' + chipHtml('setups', SETUPS, 'f-setup') + '<button type="button" class="chip add" data-a="f-addsetup">+ Eigen</button></div></div>' +
+      '<div class="field"><span class="lab">Emotie</span><div class="chips">' + EMOTIONS.map((e) => '<button type="button" class="chip' + (f.emotion === e ? ' on' : '') + '" data-a="f-emo" data-v="' + e + '">' + e + '</button>').join('') + '</div></div>' +
+      '<div class="field"><span class="lab">Fouten</span>' +
+        (autoV.length ? '<div class="chips">' + autoV.map((x) => '<span class="chip auto bad">' + esc(x) + '</span>').join('') + '</div><span class="hint">Automatisch gezien op basis van je plan</span>' : '') +
+        '<div class="chips">' + chipHtml('mistakes', MISTAKES, 'f-mistake') + '<button type="button" class="chip add" data-a="f-addmistake">+ Eigen</button></div></div>' +
     '</div>' +
     '<div class="sheet-foot"><button type="button" class="btn primary block" data-a="save"' + (S.busy ? ' disabled' : '') + '>' + (S.busy ? 'Opslaan…' : (f.id ? 'Wijzigingen opslaan' : 'Trade opslaan')) + '</button></div>' +
   '</div></div>';
+}
+function planCard(t) {
+  const p = planOf(t);
+  const pc = planChecks(t);
+  const br = biasResult(p, t.direction);
+  const hasBias = br.state !== 'empty';
+  if (!pc.total && !hasBias && !p.poi_tf && !p.bs_tf) return '';
+  const rr = plannedRR(t.entry_price, t.stop_loss, t.take_profit);
+  const rows = [];
+  if (p.poi_tf || p.poi_dir) rows.push(['POI', [p.poi_tf ? TF_LABEL[p.poi_tf] : null, p.poi_dir ? (p.poi_dir === 'bull' ? 'bullish' : 'bearish') : null].filter(Boolean).join(' · ') + (poiStrong(t) ? ' · sterk' : '')]);
+  if (p.poi_x != null || p.poi_p != null) rows.push(['X / P', (p.poi_x != null ? String(p.poi_x).replace('.', ',') : '–') + ' / ' + (p.poi_p != null ? String(p.poi_p).replace('.', ',') : '–')]);
+  if (p.bs_tf || p.entry_type) rows.push(['Entry', [p.bs_tf ? p.bs_tf + ' BS' : null, p.entry_type === 'direct' ? 'direct op BS' : p.entry_type === 'retrace' ? 'retrace + candle close' : null].filter(Boolean).join(' · ')]);
+  if (rr != null) rows.push(['Geplande RR', rr.toFixed(2).replace('.', ',')]);
+  if (p.risk_pct != null) rows.push(['Risico', String(p.risk_pct).replace('.', ',') + '%']);
+  if (p.mgmt) rows.push(['Management', (p.mgmt === 'be' ? 'BE' : p.mgmt === 'partial' ? 'Partials' : 'Laten lopen') + (p.partial_rr != null ? ' bij ' + String(p.partial_rr).replace('.', ',') + 'R' : '')]);
+  const biasTbl = hasBias ? '<div class="bias-mini">' + TFS.map(([k, lab]) => '<div><span>' + lab + '</span>' + biasPill(tfBias((p.bias || {})[k])) + '</div>').join('') + '</div>' + biasBanner(br) : '';
+  return '<div class="card" style="gap:12px"><div class="row between"><h3>Plan-check</h3>' + (pc.total ? '<span class="score ' + (pc.passed === pc.total ? 'win' : pc.passed / pc.total >= 0.7 ? '' : 'loss') + '">' + pc.passed + '/' + pc.total + '</span>' : '') + '</div>' +
+    biasTbl +
+    (rows.length ? '<div class="kv">' + rows.map((r) => '<span class="muted">' + r[0] + '</span><span>' + esc(r[1]) + '</span>').join('') + '</div>' : '') +
+    (pc.total ? '<div class="checks">' + pc.checks.map((c) => '<div class="' + (c[1] ? 'ok' : 'no') + '"><span>' + (c[1] ? '✓' : '✕') + '</span>' + esc(c[0]) + '</div>').join('') + '</div>' : '') +
+  '</div>';
 }
 function detailSheet() {
   const t = S.trades.find((x) => x.id === S.detail);
@@ -853,11 +1116,13 @@ function detailSheet() {
       '<div class="row" style="gap:14px">' + assetLogo(t.pair) + '<div class="grow"><div style="font-size:20px;font-weight:700">' + esc(t.pair) + ' <span class="dir ' + t.direction + '" style="vertical-align:middle">' + t.direction.toUpperCase() + '</span></div><div class="hint">' + esc([acc ? acc.name : null, t.session, t.timeframe].filter(Boolean).join(' · ')) + '</div></div>' +
         '<div style="text-align:right"><div class="' + cls(ref) + '" style="font-size:24px;font-weight:700">' + (t.result_r != null ? fmtR(Number(t.result_r)) : ref == null ? 'Open' : '') + '</div><div class="' + cls(ref) + '">' + (t.result_money != null ? fmtMoney(Number(t.result_money)) : '') + '</div></div></div>' +
       (prices.length ? '<div class="card-list">' + prices.map((p) => '<div class="li"><span class="muted">' + p[0] + '</span><span>' + esc(String(p[1]).replace('.', ',')) + '</span></div>').join('') + '</div>' : '') +
+      planCard(t) +
       ((t.screenshots || []).length ? '<div class="field"><span class="lab">Screenshots</span>' + t.screenshots.map((p) => urlOf(p) ? '<button type="button" class="shot-big" data-a="lightbox" data-v="' + esc(p) + '" aria-label="Screenshot vergroten"><img src="' + esc(urlOf(p)) + '" alt="Screenshot van de trade"></button>' : '<div class="shot-big" style="height:160px;display:flex;align-items:center;justify-content:center"><div class="spinner"></div></div>').join('') + '</div>' : '') +
       (t.notes ? '<div class="field"><span class="lab">Notitie</span><div class="card" style="white-space:pre-wrap;font-size:15px;line-height:1.5">' + esc(t.notes) + '</div></div>' : '') +
-      ((t.setups || []).length ? '<div class="field"><span class="lab">Setups</span>' + tagRow(t.setups) + '</div>' : '') +
+      (planOf(t).observation ? '<div class="field"><span class="lab">Eigen observatie</span><div class="card" style="white-space:pre-wrap;font-size:15px;line-height:1.5">' + esc(planOf(t).observation) + '</div></div>' : '') +
+      (planTags(t).concat(t.setups || []).length ? '<div class="field"><span class="lab">Setups</span>' + tagRow(planTags(t).concat(t.setups || [])) + '</div>' : '') +
       (t.emotion ? '<div class="field"><span class="lab">Emotie</span>' + tagRow([t.emotion]) + '</div>' : '') +
-      ((t.mistakes || []).length ? '<div class="field"><span class="lab">Fouten</span>' + tagRow(t.mistakes) + '</div>' : '') +
+      (allViolations(t).length ? '<div class="field"><span class="lab">Fouten</span>' + tagRow(allViolations(t)) + '</div>' : '') +
     '</div>' +
     '<div class="sheet-foot"><button type="button" class="btn danger" data-a="del" data-v="' + t.id + '" style="height:54px;border-radius:14px">Verwijderen</button><button type="button" class="btn primary block" data-a="edit" data-v="' + t.id + '" style="flex:1">Bewerken</button></div>' +
   '</div></div>';
@@ -870,7 +1135,8 @@ function accSheet() {
     '<div class="sheet-body">' +
       '<div class="field"><span class="lab">Soort</span><div class="grid2">' + optBtn('af-mode', 'live', 'Live', f.mode === 'live') + optBtn('af-mode', 'backtest', 'Backtest', f.mode === 'backtest') + '</div></div>' +
       inp('name', 'Naam', f.mode === 'live' ? 'Alpha Pro 8% · 10K · Fase 1' : 'Goud NY-sweep · Q3 2025') +
-      (f.mode === 'live' ? inp('firm', 'Prop firm', 'Alpha Capital Group') +
+      (f.mode === 'live' ? '<div class="field"><span class="lab">Type account</span><div class="grid3">' + optBtn('af-kind', 'challenge', 'Challenge', f.kind === 'challenge') + optBtn('af-kind', 'funded', 'Funded', f.kind === 'funded') + optBtn('af-kind', 'live', 'Eigen live', f.kind === 'live') + '</div><span class="hint">Max risico per trade: 2% bij een challenge, anders 1%.</span></div>' +
+        inp('firm', 'Prop firm', 'Alpha Capital Group') +
         inp('starting_balance', 'Startbalans ($)', '10000', 'decimal') +
         '<div class="grid2">' + inp('profit_target_pct', 'Winstdoel (%)', '8', 'decimal') + inp('daily_loss_pct', 'Max dagverlies (%)', '4', 'decimal') + '</div>' +
         inp('max_drawdown_pct', 'Max drawdown (%)', '8', 'decimal') +
@@ -901,7 +1167,7 @@ function render() {
   const keep = {};
   document.querySelectorAll('[data-keep]').forEach((el) => { keep[el.getAttribute('data-keep')] = el.scrollTop; });
   const active = document.activeElement;
-  const activeKey = active && (active.getAttribute('data-f') || active.getAttribute('data-af') || active.getAttribute('data-rf'));
+  const activeKey = active && (active.getAttribute('data-f') || active.getAttribute('data-af') || active.getAttribute('data-rf') || active.getAttribute('data-pf'));
   let html;
   if (!S.ready) html = '<div class="login"><div class="spinner"></div></div>';
   else if (!S.session) html = loginHtml();
@@ -917,7 +1183,7 @@ function render() {
   document.documentElement.style.overflow = (S.form || S.detail || S.accForm || S.lightbox) ? 'hidden' : '';
   document.querySelectorAll('[data-keep]').forEach((el) => { const k = el.getAttribute('data-keep'); if (keep[k]) el.scrollTop = keep[k]; });
   if (activeKey) {
-    const el = document.querySelector('[data-f="' + activeKey + '"],[data-af="' + activeKey + '"],[data-rf="' + activeKey + '"]');
+    const el = document.querySelector('[data-f="' + activeKey + '"],[data-af="' + activeKey + '"],[data-rf="' + activeKey + '"],[data-pf="' + activeKey + '"]');
     if (el && el.tagName !== 'SELECT') { el.focus({ preventScroll: true }); }
   }
 }
@@ -956,7 +1222,17 @@ document.addEventListener('click', async (e) => {
     case 'save': saveForm(); break;
     case 'lightbox': S.lightbox = v; render(); break;
     case 'lbclose': S.lightbox = null; render(); break;
-    case 'f-pair': f.pair = v; render(); break;
+    case 'f-pair': f.pair = v; if (!f.id && (f.biasFrom || !Object.keys(f.plan.bias || {}).length)) applyPrevAnalysis(); render(); break;
+    case 'f-bias': {
+      const [tf, field, val] = v.split('|');
+      f.plan.bias = f.plan.bias || {};
+      const cur = f.plan.bias[tf] || {};
+      cur[field] = cur[field] === val ? null : val;
+      f.plan.bias[tf] = cur; f.biasFrom = null; render(); break;
+    }
+    case 'f-biasclear': f.plan.bias = {}; f.biasFrom = null; render(); break;
+    case 'f-plan': { const [k, val] = v.split('|'); f.plan[k] = f.plan[k] === val ? null : val; render(); break; }
+    case 'f-risk': { const n = Number(v); f.plan.risk_pct = Number(f.plan.risk_pct) === n ? null : n; render(); break; }
     case 'f-addpair': {
       const p = prompt('Welk pair? Bijvoorbeeld USDJPY, XAGUSD of NAS100');
       if (p && p.trim()) { f.pair = p.trim().toUpperCase().replace(/[^A-Z0-9]/g, ''); render(); }
@@ -966,6 +1242,9 @@ document.addEventListener('click', async (e) => {
     case 'f-tf': f.timeframe = f.timeframe === v ? '' : v; render(); break;
     case 'f-out': f.outcome = f.outcome === v ? null : v; render(); break;
     case 'f-more': f.more = !f.more; render(); break;
+    default:
+      if (a.indexOf('f-yn-') === 0 && f) { const k = a.slice(5); const val = v === 'yes'; f.plan[k] = f.plan[k] === val ? null : val; render(); }
+      break;
     case 'f-setup': toggleIn(f.setups, v); render(); break;
     case 'f-mistake': toggleIn(f.mistakes, v); render(); break;
     case 'f-emo': f.emotion = f.emotion === v ? '' : v; render(); break;
@@ -980,6 +1259,7 @@ document.addEventListener('click', async (e) => {
     case 'acc-save': saveAcc(); break;
     case 'acc-del': deleteAcc(v); break;
     case 'af-mode': S.accForm.mode = v; render(); break;
+    case 'af-kind': S.accForm.kind = S.accForm.kind === v ? '' : v; render(); break;
     case 'reload': loadAll(); break;
     case 'stats-tab': S.statsTab = v; ls.set('statsTab', v); render(); break;
     case 'wk-prev': S.weekOffset--; render(); break;
@@ -989,12 +1269,16 @@ document.addEventListener('click', async (e) => {
     case 'rv-save': saveReview(); break;
     case 'export': exportCsv(); break;
     case 'logout': if (confirm('Uitloggen?')) { await sb.auth.signOut(); } break;
-    default: break;
   }
 });
 document.addEventListener('input', (e) => {
   const t = e.target;
-  if (t.hasAttribute('data-f') && S.form) S.form[t.getAttribute('data-f')] = t.value;
+  if (t.hasAttribute('data-f') && S.form) {
+    const k = t.getAttribute('data-f');
+    S.form[k] = t.value;
+    if (k === 'entry' || k === 'sl' || k === 'tp') { const el = document.getElementById('rr-hint'); if (el) el.innerHTML = rrHintHtml(); }
+  }
+  else if (t.hasAttribute('data-pf') && S.form) S.form.plan[t.getAttribute('data-pf')] = t.value;
   else if (t.hasAttribute('data-af') && S.accForm) S.accForm[t.getAttribute('data-af')] = t.value;
   else if (t.hasAttribute('data-rf') && S.rv) { S.rv[t.getAttribute('data-rf')] = t.value; S.rv.dirty = true; }
 });
@@ -1009,7 +1293,7 @@ document.addEventListener('change', (e) => {
     const k = t.getAttribute('data-f');
     S.form[k] = t.value;
     if (k === 'session') S.form.sessionManual = true;
-    if (k === 'opened_at' && !S.form.sessionManual && t.value) { S.form.session = sessionFor(new Date(t.value)); render(); }
+    if (k === 'opened_at' && t.value) { if (!S.form.sessionManual) S.form.session = sessionFor(new Date(t.value)); if (!S.form.id && (S.form.biasFrom || !Object.keys(S.form.plan.bias || {}).length)) applyPrevAnalysis(); render(); }
   }
 });
 document.addEventListener('submit', async (e) => {
@@ -1034,11 +1318,14 @@ document.addEventListener('keydown', (e) => {
 
 function exportCsv() {
   const list = filteredTrades();
-  const head = ['datum', 'modus', 'account', 'pair', 'richting', 'sessie', 'timeframe', 'resultaat_r', 'resultaat_dollar', 'entry', 'stop_loss', 'take_profit', 'exit', 'setups', 'emotie', 'fouten', 'notitie'];
+  const head = ['datum', 'modus', 'account', 'pair', 'richting', 'sessie', 'timeframe', 'resultaat_r', 'resultaat_dollar', 'entry', 'stop_loss', 'take_profit', 'exit', 'setups', 'emotie', 'fouten', 'notitie', 'bias', 'bias_M', 'bias_W', 'bias_D', 'bias_4H', 'bias_1H', 'poi_tf', 'poi_richting', 'bs_tf', 'entry_type', 'risico_pct', 'management', 'plan_score', 'observatie'];
   const q = (v) => { const s = v == null ? '' : String(v); return /[";\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   const rows = list.map((t) => [toLocalInput(new Date(t.opened_at)).replace('T', ' '), t.mode, (accById(t.account_id) || {}).name, t.pair, t.direction, t.session, t.timeframe,
     t.result_r == null ? '' : String(t.result_r).replace('.', ','), t.result_money == null ? '' : String(t.result_money).replace('.', ','),
-    t.entry_price, t.stop_loss, t.take_profit, t.exit_price, (t.setups || []).join(' | '), t.emotion, (t.mistakes || []).join(' | '), t.notes].map(q).join(';'));
+    t.entry_price, t.stop_loss, t.take_profit, t.exit_price, planTags(t).concat(t.setups || []).join(' | '), t.emotion, allViolations(t).join(' | '), t.notes,
+    (function () { const r = biasResult(planOf(t), t.direction); return r.state === 'empty' ? '' : r.label; })()].concat(TFS.map(([k]) => tfBias((planOf(t).bias || {})[k]) || ''))
+    .concat([planOf(t).poi_tf ? TF_LABEL[planOf(t).poi_tf] : '', planOf(t).poi_dir || '', planOf(t).bs_tf || '', planOf(t).entry_type || '', planOf(t).risk_pct == null ? '' : String(planOf(t).risk_pct).replace('.', ','), planOf(t).mgmt || '',
+      (function () { const c = planChecks(t); return c.total ? c.passed + '/' + c.total : ''; })(), planOf(t).observation || '']).map(q).join(';'));
   const blob = new Blob(['﻿' + [head.join(';')].concat(rows).join('\n')], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
